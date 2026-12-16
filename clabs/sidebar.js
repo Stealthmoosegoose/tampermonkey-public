@@ -799,6 +799,14 @@
     }
     #${ID} .lxd-arrange-del:hover { color: #e53e3e; }
 
+    #${ID} .lxd-sel-hint {
+      display: flex; align-items: center; gap: 8px;
+      margin: 0; padding: 7px 12px; background: #fff8d6; border-bottom: 1px solid #f0dc8c;
+      font-size: 12px; line-height: 1.35; color: #4a3d00; flex-shrink: 0;
+    }
+    #${ID} .lxd-sel-hint[hidden] { display: none; }
+    #${ID} .lxd-sel-text { flex: 1; }
+    #${ID} .lxd-sel-clear { border: 0; background: none; cursor: pointer; color: #7a6a20; font-size: 13px; padding: 2px 4px; }
     #${ID} .lxd-search-wrap {
       padding: 7px 12px 6px;
       background: white;
@@ -1431,7 +1439,7 @@
           : (c.preview || '')}</div>
         <div class="lxd-comp-tile-name">${c.name}</div>
         <div class="lxd-comp-tile-actions">
-          <button class="lxd-btn-insert" data-html="${inner}" data-type="${compType}">Insert</button>
+          <button class="lxd-btn-insert" data-idx="${idx}" data-html="${inner}" data-type="${compType}">Insert</button>
           <button class="lxd-btn-copy"   data-html="${inner}">Copy</button>
           ${settingsBtn}
         </div>
@@ -1762,6 +1770,7 @@
     <div class="lxd-search-wrap" id="${ID}-search-wrap">
       <input class="lxd-search" id="${ID}-search" placeholder="Search…" type="search">
     </div>
+    <div class="lxd-sel-hint" id="${ID}-sel-hint" hidden><span class="lxd-sel-text"></span><button type="button" class="lxd-sel-clear" title="Deselect in the editor">✕</button></div>
 
     <div class="lxd-panel active" id="${ID}-panel-components">
       <div class="lxd-comp-home" id="${ID}-comp-home">
@@ -2288,6 +2297,312 @@
     ensurePlaceholder(ed);
   }
 
+
+  // ── Fill an element from the editor selection ─────────────────────────────
+  // Highlight content in the editor, then click Insert on an element: the
+  // highlighted headings, text and images are poured into the element's spots
+  // in order, and the element replaces the highlighted content.
+  //
+  // Rules (in order of what's highlighted):
+  //   • Images fill the element's image spots, first to last.
+  //   • Headings fill heading spots (incl. accordion titles), first to last.
+  //   • Text after a heading goes into the text spot that follows that heading.
+  //   • Otherwise each text spot takes as many paragraphs as the example has,
+  //     and the last spot takes the rest.
+  //   • A horizontal line (—) means "move on to the next text spot".
+  //   • Spots with nothing to fill keep their placeholder text.
+
+  const FILL_CONTAINERS = new Set(['SECTION', 'DIV', 'FIGURE', 'ARTICLE', 'ASIDE', 'DETAILS']);
+
+  function cleanNode(n) {
+    const c = n.cloneNode(true);
+    const all = [c, ...(c.querySelectorAll ? c.querySelectorAll('*') : [])];
+    all.forEach(el => {
+      if (!el.attributes) return;
+      if (el.hasAttribute('data-mce-bogus')) { el.remove(); return; }
+      if (el.tagName === 'IMG' && el.getAttribute('data-mce-src')) el.setAttribute('src', el.getAttribute('data-mce-src'));
+      if (el.tagName === 'A' && el.getAttribute('data-mce-href')) el.setAttribute('href', el.getAttribute('data-mce-href'));
+      [...el.attributes].forEach(a => { if (a.name.startsWith('data-mce')) el.removeAttribute(a.name); });
+    });
+    return c;
+  }
+
+  function hasContent(el) {
+    if (!el) return false;
+    if (el.nodeType === 3) return /\S/.test(el.textContent.replace(/ /g, ' '));
+    if (el.nodeType !== 1) return false;
+    if (el.tagName === 'HR') return true;
+    if (el.querySelector && el.querySelector('img, iframe, video, table, hr')) return true;
+    if (['IMG', 'IFRAME', 'VIDEO', 'TABLE'].includes(el.tagName)) return true;
+    return /\S/.test(el.textContent.replace(/ /g, ' '));
+  }
+
+  // Top-level pieces of the page that the selection touches (whole paragraphs,
+  // whole lists, whole images), in document order.
+  function getSelectionTops(ed) {
+    try {
+      const rng = ed.selection.getRng();
+      if (!rng || rng.collapsed) return null;
+      const body = ed.getBody();
+      const isStop = el => el === body || el.classList?.contains('new-canvas') || el.tagName === 'SECTION';
+      const tops = [];
+      const add = el => {
+        if (!el || el === body) return;
+        while (el.parentElement && !isStop(el.parentElement)) el = el.parentElement;
+        if (isStop(el)) return;
+        if (el.closest(`[${PH_ATTR}]`)) return;
+        if (!tops.includes(el)) tops.push(el);
+      };
+      (ed.selection.getSelectedBlocks() || []).forEach(add);
+      const node = ed.selection.getNode();
+      if (node && node.tagName === 'IMG') add(node);
+      const list = tops
+        .filter(hasContent)
+        .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+      return list.length ? list : null;
+    } catch (e) { return null; }
+  }
+
+  // Break the selected tops into an ordered stream of heading / body / image / hr pieces
+  function selectionPieces(tops) {
+    const out = [];
+    const walk = el => {
+      if (el.nodeType !== 1 || !hasContent(el)) return;
+      const t = el.tagName;
+      if (/^H[1-6]$/.test(t) || t === 'SUMMARY') { out.push({ kind: 'h', node: cleanNode(el) }); return; }
+      if (t === 'HR') { out.push({ kind: 'hr' }); return; }
+      if (t === 'IMG') { out.push({ kind: 'img', node: cleanNode(el) }); return; }
+      if (t === 'P' && el.querySelector('img')) {
+        const c = cleanNode(el);
+        c.querySelectorAll('img').forEach(img => { out.push({ kind: 'img', node: img.cloneNode(true) }); img.remove(); });
+        if (hasContent(c)) out.push({ kind: 'b', node: c });
+        return;
+      }
+      if (FILL_CONTAINERS.has(t)) { [...el.children].forEach(walk); return; }
+      out.push({ kind: 'b', node: cleanNode(el) });   // p, ul, ol, table, blockquote…
+    };
+    tops.forEach(walk);
+    return out;
+  }
+
+  function summarizePieces(pieces) {
+    const n = k => pieces.filter(p => p.kind === k).length;
+    const parts = [];
+    const h = n('h'), b = n('b'), i = n('img');
+    if (h) parts.push(h + ' heading' + (h > 1 ? 's' : ''));
+    if (b) parts.push(b + ' text block' + (b > 1 ? 's' : ''));
+    if (i) parts.push(i + ' image' + (i > 1 ? 's' : ''));
+    return parts.join(' · ');
+  }
+
+  // Pour the pieces into an element's HTML. Returns { html, leftover, unfilled }.
+  function fillTemplate(templateHtml, pieces, opts = {}) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = templateHtml;
+    const root = tpl.content;
+
+    // ── Find the template's spots ──
+    const imgSlots = [];
+    const seq = [];        // ordered heading spots and text runs
+    const fixedLabel = el => el.matches('p.tag') || !!el.closest('.video-tag-wrapper');
+    let lastRun = null;
+    root.querySelectorAll('*').forEach(el => {
+      if (el.closest('[data-lxd-slot]') && !el.hasAttribute('data-lxd-slot')) return;
+      const t = el.tagName;
+      if (t === 'IMG') { imgSlots.push(el); return; }
+      if (fixedLabel(el)) return;
+      if (/^H[1-6]$/.test(t) || t === 'SUMMARY') {
+        if (opts.skipFirstHeading && !seq.some(s => s.kind === 'h') && !opts._skipped) { opts._skipped = true; return; }
+        el.setAttribute('data-lxd-slot', '');
+        seq.push({ kind: 'h', el }); lastRun = null; return;
+      }
+      if ((t === 'P' || t === 'UL' || t === 'OL') && !el.querySelector('img')) {
+        el.setAttribute('data-lxd-slot', '');
+        if (lastRun && lastRun.parent === el.parentElement) { lastRun.ph.push(el); return; }
+        lastRun = { kind: 'b', parent: el.parentElement, ph: [el], items: [] };
+        seq.push(lastRun);
+        return;
+      }
+    });
+    const runs = seq.filter(s => s.kind === 'b');
+    const finalRun = runs[runs.length - 1];
+    const hasHeadingSlots = seq.some(s => s.kind === 'h');
+
+    // ── Images ──
+    let stream = pieces.slice();
+    let used = 0;
+    stream = stream.filter(p => {
+      if (p.kind !== 'img' || used >= imgSlots.length) return true;
+      const slot = imgSlots[used++], src = p.node;
+      slot.setAttribute('src', src.getAttribute('src') || '');
+      slot.setAttribute('alt', src.getAttribute('alt') || '');
+      ['width', 'height', 'srcset', 'sizes'].forEach(a => {
+        if (src.hasAttribute(a)) slot.setAttribute(a, src.getAttribute(a)); else slot.removeAttribute(a);
+      });
+      return false;
+    });
+    // Extra images travel with the text, wrapped in a paragraph
+    stream = stream.map(p => {
+      if (p.kind !== 'img') return p;
+      const para = document.createElement('p'); para.appendChild(p.node);
+      return { kind: 'b', node: para };
+    });
+
+    // ── Text ──
+    const headingCount = stream.filter(p => p.kind === 'h').length;
+    const separated = stream.some(p => p.kind === 'hr') || (!hasHeadingSlots && headingCount >= 2 && runs.length > 1);
+    const leftover = [];
+    let ptr = 0, cur = null, forceNext = false;
+
+    const nextRun = () => {
+      const from = cur ? seq.indexOf(cur) + 1 : ptr;
+      for (let i = Math.max(from, ptr); i < seq.length; i++) {
+        if (seq[i].kind === 'b') { ptr = i + 1; return seq[i]; }
+      }
+      return null;
+    };
+    const addBody = node => {
+      const fits = cur && !forceNext && (separated || cur === finalRun || cur.items.length < cur.ph.length);
+      if (!fits) {
+        const nr = nextRun();
+        if (nr) { cur = nr; forceNext = false; }
+        else if (!cur) { leftover.push(node); return; }
+        // no later spot: overflow into the current one
+      }
+      cur.items.push(node);
+    };
+
+    stream.forEach(p => {
+      if (p.kind === 'hr') { if (cur && cur.items.length) forceNext = true; return; }
+      if (p.kind === 'h') {
+        const idx = seq.findIndex((s, i) => i >= ptr && s.kind === 'h' && !s.filled);
+        if (idx !== -1) {
+          const slot = seq[idx];
+          slot.el.innerHTML = p.node.innerHTML.trim();
+          slot.filled = true;
+          ptr = idx + 1; cur = null; forceNext = false;
+          return;
+        }
+        if (separated && cur && cur.items.length) forceNext = true;
+      }
+      addBody(p.node);
+    });
+
+    // Write the text runs into the template
+    runs.forEach(run => {
+      if (!run.items.length) return;
+      const first = run.ph[0];
+      run.items.forEach((node, i) => {
+        let out = node;
+        const ph = run.ph[i] || null;
+        // Keep the example paragraph's class and simple <em>/<strong> wrapper
+        if (ph && ph.tagName === 'P' && node.tagName === 'P') {
+          out = document.createElement('p');
+          if (ph.className) out.className = ph.className;
+          const only = ph.children.length === 1 && ph.firstElementChild;
+          const onlyChild = only && ph.textContent.trim() === only.textContent.trim() && /^(EM|STRONG|I|B)$/.test(only.tagName);
+          const alreadyWrapped = node.children.length === 1 && node.firstElementChild.tagName === (only && only.tagName) && node.textContent.trim() === node.firstElementChild.textContent.trim();
+          if (onlyChild && !alreadyWrapped) {
+            const w = document.createElement(only.tagName.toLowerCase());
+            w.innerHTML = node.innerHTML; out.appendChild(w);
+          } else out.innerHTML = node.innerHTML;
+        }
+        first.parentNode.insertBefore(out, first);
+      });
+      run.ph.forEach(ph => ph.remove());
+      run.filled = true;
+    });
+
+    const unfilled = seq.filter(s => !s.filled).length + Math.max(0, imgSlots.length - used);
+    root.querySelectorAll('[data-lxd-slot]').forEach(el => el.removeAttribute('data-lxd-slot'));
+    const div = document.createElement('div'); div.appendChild(root.cloneNode(true));
+    const lo = document.createElement('div'); leftover.forEach(n => lo.appendChild(n));
+    return { html: div.innerHTML, leftover: lo.innerHTML, unfilled };
+  }
+
+  // Build the element's HTML for a selection (builders get the right item count)
+  function templateForSelection(comp, fallbackHtml, pieces) {
+    if (comp && comp.build && comp.name === 'Accordion') {
+      const hs = pieces.filter(p => p.kind === 'h').length;
+      const titled = pieces.length > 1 && pieces[0].kind === 'h' && pieces[1].kind === 'h';
+      const items = Math.max(1, Math.min(12, titled ? hs - 1 : hs));
+      return { html: stripWrapper(comp.build({ items })), opts: { skipFirstHeading: !titled } };
+    }
+    return { html: fallbackHtml, opts: {} };
+  }
+
+  // Replace the selected content with the filled element. Returns true if handled.
+  function fillFromSelection(comp, html, type) {
+    const ed = getEditor();
+    if (!ed) return false;
+    const tops = getSelectionTops(ed);
+    if (!tops) return false;
+    const pieces = selectionPieces(tops);
+    if (!pieces.some(p => p.kind !== 'hr')) return false;
+
+    const t = templateForSelection(comp, html, pieces);
+    const res = fillTemplate(t.html, pieces, t.opts);
+    const isText = type === 'text';
+    let elementHtml = res.html;
+    if (isText) elementHtml = elementHtml.replace(/^\s*<section[^>]*>\s*/, '').replace(/\s*<\/section>\s*$/, '');
+    const extra = res.leftover
+      ? (isText ? res.leftover : `<section class="text-block">\n${res.leftover}\n</section>`)
+      : '';
+
+    const first = tops[0];
+    const body = ed.getBody();
+    const sec = first.parentElement && first.parentElement.tagName === 'SECTION' ? first.parentElement : null;
+
+    ed.undoManager.transact(() => {
+      if (isText) {
+        // Fragment: drop it right where the selection was
+        if (sec) {
+          first.insertAdjacentHTML('beforebegin', elementHtml + extra);
+        } else {
+          first.insertAdjacentHTML('beforebegin', `<section class="text-block">\n${elementHtml}${extra}\n</section>`);
+        }
+        tops.forEach(el => el.remove());
+      } else if (sec) {
+        // Section-level element: split the section around the selection
+        const after = sec.cloneNode(false);
+        let n = first.nextSibling;
+        while (n) { const next = n.nextSibling; if (!tops.includes(n)) after.appendChild(n); n = next; }
+        tops.forEach(el => el.remove());
+        sec.insertAdjacentHTML('afterend', elementHtml + extra);
+        let anchor = sec.nextElementSibling;
+        if (extra) anchor = anchor && anchor.nextElementSibling;
+        if (hasContent(after)) (anchor || sec).insertAdjacentElement('afterend', after);
+        if (!hasContent(sec)) sec.remove();
+      } else {
+        first.insertAdjacentHTML('beforebegin', elementHtml + extra);
+        tops.forEach(el => el.remove());
+      }
+    });
+    try { ed.nodeChanged(); ed.setDirty(true); } catch (e) {}
+    try { ensurePlaceholder(ed); } catch (e) {}
+    updateSelectionHint();
+
+    let msg = 'Filled from selection ✓';
+    if (res.unfilled) msg += ` · ${res.unfilled} spot${res.unfilled > 1 ? 's' : ''} left as placeholder`;
+    if (res.leftover) msg += ' · extra content kept below';
+    showToast(msg);
+    return true;
+  }
+
+  // ── Selection hint under the search box ──
+  let selHintTimer = null;
+  function updateSelectionHint() {
+    const hint = document.getElementById(ID + '-sel-hint');
+    if (!hint) { clearInterval(selHintTimer); return; }
+    const ed = getEditor();
+    const tops = ed && getSelectionTops(ed);
+    const pieces = tops ? selectionPieces(tops) : [];
+    const summary = summarizePieces(pieces);
+    if (!summary) { hint.hidden = true; return; }
+    hint.hidden = false;
+    hint.querySelector('.lxd-sel-text').textContent = `✂ Highlighted: ${summary}. Click Insert on an element to fill it.`;
+  }
+
   function insertHTML(html, type) {
     type = type || 'standalone';
     const ed = getEditor();
@@ -2616,14 +2931,18 @@
     btn.closest('.lxd-comp-tile-settings').querySelectorAll('[data-field]').forEach(input => {
       vals[input.dataset.field] = input.type === 'checkbox' ? input.checked : input.value;
     });
-    insertHTML(stripWrapper(comp.build(vals)), comp.type || 'standalone');
+    const built = stripWrapper(comp.build(vals));
+    if (!fillFromSelection(null, built, comp.type || 'standalone')) insertHTML(built, comp.type || 'standalone');
   });
 
   sidebar.addEventListener('click', e => {
     const btn = e.target.closest('.lxd-btn-insert, .lxd-btn-copy');
     if (!btn) return;
     const html = decodeURIComponent(btn.dataset.html);
-    if (btn.classList.contains('lxd-btn-insert')) insertHTML(html, btn.dataset.type || 'standalone');
+    if (btn.classList.contains('lxd-btn-insert')) {
+      const comp = btn.dataset.idx != null ? COMPONENTS[+btn.dataset.idx] : null;
+      if (!fillFromSelection(comp, html, btn.dataset.type || 'standalone')) insertHTML(html, btn.dataset.type || 'standalone');
+    }
     else copyHTML(html);
   });
 
@@ -2868,6 +3187,14 @@
     .catch(err => {
       console.warn('[LXD] Cookbook unavailable, using built-in components.', err);
     });
+
+  // ── Selection hint polling ──
+  selHintTimer = setInterval(updateSelectionHint, 600);
+  document.getElementById(ID + '-sel-hint').querySelector('.lxd-sel-clear').addEventListener('click', () => {
+    const ed = getEditor();
+    try { ed && ed.selection.collapse(false); } catch (e) {}
+    updateSelectionHint();
+  });
 
   // ── Preview mode toggle ──────────────────────────────────────────────────
   const previewBtn = document.getElementById(ID + '-preview-mode');
