@@ -679,6 +679,12 @@
       transition: background .15s;
     }
     #${ID} .lxd-comp-tile-preview:hover { background: #f0ede6; }
+    #${ID}.lxd-live-mode .lxd-comp-tile-preview {
+      height: auto; max-height: 220px; padding: 0; display: block; background: #fff;
+    }
+    #${ID}.lxd-live-mode .lxd-comp-tile-preview:hover { background: #fff; }
+    #${ID}.lxd-live-mode .lxd-comp-tile-preview:hover .lxd-live { opacity: .85; }
+    #${ID} .lxd-live { display: block; width: 100%; min-height: 60px; transition: opacity .15s; }
     #${ID} .lxd-comp-tile-preview > * { pointer-events: none; width: 100%; }
     #${ID} .lxd-comp-tile-name { padding: 6px 10px 4px; font-size: .75rem; font-weight: 600; color: #1c1c1e; line-height: 1.3; }
     #${ID} .lxd-comp-tile-actions { display: flex; gap: 5px; padding: 0 10px 9px; }
@@ -1325,6 +1331,66 @@
     Tables:   '#F59E0B',
   };
 
+  // ── Tile previews: 'sketch' (hand-drawn mockups) or 'live' (real course CSS) ──
+  const COURSE_CSS_URL = 'https://academic-innovation.github.io/canvas-css/dist/canvas-style.css';
+  const COURSE_FONTS_URL = 'https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:ital,wght@0,400;0,700;1,400;1,700&family=Montserrat:ital,wght@0,500..900;1,500&family=Noto+Serif:ital,wght@0,300;0,400;1,400&display=swap';
+  const LIVE_STAGE_W = 900;   // render at roughly Canvas content width, then shrink
+  let previewMode = 'sketch';
+  try { if (localStorage.getItem('lxd-preview-mode') === 'live') previewMode = 'live'; } catch (e) {}
+
+  // Fonts declared inside a shadow root are ignored by browsers, so the course
+  // fonts are declared once on the page itself (only defines fonts, styles nothing).
+  function ensureCourseFonts() {
+    if (document.getElementById(ID + '-course-fonts')) return;
+    const l = document.createElement('link');
+    l.id = ID + '-course-fonts'; l.rel = 'stylesheet'; l.href = COURSE_FONTS_URL;
+    document.head.appendChild(l);
+  }
+
+  function livePreviewSource(c) {
+    return c.livePreview || stripWrapper(c.html);
+  }
+
+  // Draws real HTML with the course stylesheet inside an isolated shadow root,
+  // scaled down to the tile width. Canvas's and the sidebar's CSS can't leak in.
+  function renderLivePreview(host, html) {
+    ensureCourseFonts();
+    const root = host.shadowRoot || host.attachShadow({ mode: 'open' });
+    root.innerHTML = `
+      <style>
+        :host { all: initial; display: block; position: relative; overflow: hidden; height: 120px; background: #fff; }
+        .stage { position: absolute; top: 0; left: 0; width: ${LIVE_STAGE_W}px; padding: 24px 32px; box-sizing: border-box; transform-origin: 0 0; pointer-events: none; }
+        .new-canvas { margin: 0 !important; }
+        .fade { position: absolute; left: 0; right: 0; bottom: 0; height: 28px; background: linear-gradient(transparent, #fff); display: none; }
+      </style>
+      <link rel="stylesheet" href="${COURSE_CSS_URL}">
+      <div class="stage"><div class="new-canvas">${html}</div></div>
+      <div class="fade"></div>`;
+    const stage = root.querySelector('.stage');
+    const fade  = root.querySelector('.fade');
+    const fit = () => {
+      const w = host.clientWidth || 280;
+      const scale = w / LIVE_STAGE_W;
+      stage.style.transform = `scale(${scale})`;
+      const full = stage.scrollHeight * scale;
+      const h = Math.max(60, Math.min(220, Math.ceil(full)));
+      host.style.height = h + 'px';
+      fade.style.display = full > 220 ? 'block' : 'none';
+    };
+    root.querySelector('link').addEventListener('load', fit);
+    root.querySelectorAll('img').forEach(img => img.addEventListener('load', fit));
+    if (!host.__lxdRO) { host.__lxdRO = new ResizeObserver(fit); host.__lxdRO.observe(host); }
+    fit();
+  }
+
+  function hydrateLivePreviews(scope) {
+    scope.querySelectorAll('.lxd-live:not([data-done])').forEach(el => {
+      el.dataset.done = '1';
+      const c = COMPONENTS[+el.dataset.idx];
+      if (c) renderLivePreview(el, livePreviewSource(c));
+    });
+  }
+
   function catTilesHTML() {
     const cats = [...new Set(COMPONENTS.map(c => c.cat))];
     return cats.map(cat => {
@@ -1360,7 +1426,9 @@
       })() : '';
 
       return `<div class="lxd-comp-tile" data-name="${c.name.toLowerCase()}">
-        <div class="lxd-comp-tile-preview">${c.preview || ''}</div>
+        <div class="lxd-comp-tile-preview">${previewMode === 'live'
+          ? `<div class="lxd-live" data-idx="${idx}"></div>`
+          : (c.preview || '')}</div>
         <div class="lxd-comp-tile-name">${c.name}</div>
         <div class="lxd-comp-tile-actions">
           <button class="lxd-btn-insert" data-html="${inner}" data-type="${compType}">Insert</button>
@@ -1688,6 +1756,7 @@
     <div class="lxd-editor-tools">
       <button class="lxd-blocks-btn" id="${ID}-show-blocks" title="Outline text &amp; video blocks in the editor (editor-only, not published)">👁 Blocks</button>
       <button class="lxd-blocks-btn" id="${ID}-insert-p" title="Insert a paragraph at your cursor">¶ Paragraph</button>
+      <button class="lxd-blocks-btn" id="${ID}-preview-mode" title="Switch tile previews between simple sketches and the real course styling">🎨 Live previews</button>
     </div>
 
     <div class="lxd-search-wrap" id="${ID}-search-wrap">
@@ -2567,6 +2636,8 @@
     tile.querySelector('.lxd-btn-insert').dataset.html = chip.dataset.vh;
     tile.querySelector('.lxd-btn-insert').dataset.type = chip.dataset.vtype;
     tile.querySelector('.lxd-btn-copy').dataset.html   = chip.dataset.vh;
+    const live = tile.querySelector('.lxd-live');
+    if (live) renderLivePreview(live, decodeURIComponent(chip.dataset.vh));
   });
 
   sidebar.addEventListener('click', e => {
@@ -2725,6 +2796,7 @@
         // The default-colour entry is the one whose HTML the built-in mirrors
         const isPrimary = !/-(maize|cool-blue|um-blue)$/.test(it.id);
         if (isPrimary && !builtin.build && !builtin.variants) builtin.html = wrapped;
+        if (isPrimary && it.previewHtml) builtin.livePreview = it.previewHtml;
         return;
       }
 
@@ -2750,6 +2822,7 @@
         keywords: it.keywords || '',
         preview: genericPreview(color),
         html: wrapped,
+        livePreview: it.previewHtml || '',
         fromCookbook: true,
       });
     });
@@ -2795,6 +2868,24 @@
     .catch(err => {
       console.warn('[LXD] Cookbook unavailable, using built-in components.', err);
     });
+
+  // ── Preview mode toggle ──────────────────────────────────────────────────
+  const previewBtn = document.getElementById(ID + '-preview-mode');
+  function applyPreviewMode() {
+    sidebar.classList.toggle('lxd-live-mode', previewMode === 'live');
+    previewBtn.classList.toggle('active', previewMode === 'live');
+    previewBtn.textContent = previewMode === 'live' ? '✏️ Sketch previews' : '🎨 Live previews';
+  }
+  previewBtn.addEventListener('click', () => {
+    previewMode = previewMode === 'live' ? 'sketch' : 'live';
+    try { localStorage.setItem('lxd-preview-mode', previewMode); } catch (e) {}
+    applyPreviewMode();
+    refreshComponentsPanel();
+  });
+  applyPreviewMode();
+  // Any time tiles are (re)drawn, fill in live previews
+  new MutationObserver(() => hydrateLivePreviews(sidebar))
+    .observe(sidebar, { childList: true, subtree: true });
 
   document.getElementById(ID + '-search').addEventListener('input', e => {
     const q = e.target.value.toLowerCase().trim();
